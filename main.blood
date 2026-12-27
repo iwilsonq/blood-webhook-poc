@@ -1,0 +1,150 @@
+/// HTTP ingress for the webhook queue.
+///
+///   GET  /health             -> {"ok":true}
+///   POST /webhooks           -> body {"idempotency_key":"...","payload":{...}}; 201 new, 200 duplicate
+///   GET  /webhooks           -> all stored webhooks
+///   POST /webhooks/process   -> claim and deliver the oldest queued webhook
+namespace blood_webhook_poc
+
+const PORT: u16 = 8787
+const DB_PATH: str = "webhooks.db"
+
+@derive(std.Json)
+pub struct Incoming {
+    pub idempotency_key: str,
+    pub payload: std.json.Value,
+}
+
+@derive(std.Json, Copy)
+struct Health { ok: bool }
+
+@derive(std.Json)
+struct Processed { processed: Option<Webhook> }
+
+/// The database, shared by every request through the `Db` effect.
+pub service Db {
+    fn enqueue(key: str, payload: str) -> Enqueued fails { bsqlite.Error };
+    fn list() -> Vec<Webhook> fails { bsqlite.Error };
+    fn process_next() -> Option<Webhook> fails { bsqlite.Error };
+}
+
+layer SqliteDb(move db: bsqlite.Database): Db needs { std.sys.Fs, std.sys.Clock } {
+    let mu: std.sync.Mutex<bsqlite.Database> = std.sync.Mutex.new(move db)
+    defer close_db(move mu)
+
+    fn enqueue(key: str, payload: str) -> Enqueued fails { bsqlite.Error } {
+        let res = mu.with(|mut conn: bsqlite.Database| -> Result<Enqueued, bsqlite.Error> {
+            try blood_webhook_poc.enqueue(mut conn, key, payload)
+        })
+        match res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn list() -> Vec<Webhook> fails { bsqlite.Error } {
+        let res = mu.with(|mut conn: bsqlite.Database| -> Result<Vec<Webhook>, bsqlite.Error> {
+            try blood_webhook_poc.list(mut conn)
+        })
+        match res { .Ok(v) => v, .Err(e) => fail e }
+    }
+
+    fn process_next() -> Option<Webhook> fails { bsqlite.Error } {
+        let res = mu.with(|mut conn: bsqlite.Database| -> Result<Option<Webhook>, bsqlite.Error> {
+            try blood_webhook_poc.process_next(mut conn)
+        })
+        match res { .Ok(v) => v, .Err(e) => fail e }
+    }
+}
+
+fn close_db(move mu: std.sync.Mutex<bsqlite.Database>) needs { std.sys.Fs } {
+    bsqlite.Database.close(move std.sync.Mutex.into_inner(move mu))
+}
+
+fn store_error(e: bsqlite.Error) -> http.Response {
+    http.Response.error_json(500, "store_error", bsqlite.error_text(e))
+}
+
+fn receive(mut req: http.Request) -> http.Response needs { Db } {
+    let incoming: Incoming = std.json.decode_bytes<Incoming>(req.body_bytes()) catch {
+        bad => return http.Response.error_json(400, "invalid_json", bad.format_in(req.body_bytes())),
+    }
+    let key = incoming.idempotency_key.trim()
+    if key.len() == 0 || key.len() > 128 {
+        return http.Response.error_json(400, "invalid_key", "idempotency_key must be 1 to 128 characters")
+    }
+    let result = Db.enqueue(key, std.json.encode(incoming.payload)) catch { e => return store_error(e) }
+    http.Response.json(if result.duplicate { 200 } else { 201 }, result)
+}
+
+layer Api: http.App needs { Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_endpoint(http.get_route("/health"), 0u32)?
+        b.add_endpoint(http.post_route("/webhooks"), 1u32)?
+        b.add_endpoint(http.get_route("/webhooks"), 2u32)?
+        b.add_endpoint(http.post_route("/webhooks/process"), 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        match req.route_id() {
+            0u32 => http.Response.json(200, Health { ok: true }),
+            1u32 => receive(mut req),
+            2u32 => {
+                let items = Db.list() catch { e => return store_error(e) }
+                http.Response.json(200, items)
+            },
+            3u32 => {
+                let processed = Db.process_next() catch { e => return store_error(e) }
+                http.Response.json(200, Processed { processed })
+            },
+            _ => http.Response.error_json(404, "not_found", "route not found"),
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_writer(DB_PATH, "$DB_PATH.work") catch {
+            e => {
+                std.sys.Stdio.eprintln("error: cannot open $DB_PATH: ${bsqlite.error_text(e)}")
+                return 1
+            },
+        }
+        init_schema(mut db) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: cannot create schema: ${bsqlite.error_text(e)}")
+                bsqlite.Database.close(move db)
+                return 1
+            },
+        }
+        // serve_on_signals drains in-flight requests on SIGTERM/SIGINT and returns, so the
+        // SqliteDb layer's defer closes the database cleanly.
+        let listener = http.listen(PORT) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: cannot listen on port $PORT: ${std.text.show(e)}")
+                bsqlite.Database.close(move db)
+                return 1
+            },
+        }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: cannot watch signals: ${std.text.show(e)}")
+                bsqlite.Database.close(move db)
+                return 1
+            },
+        }
+        defer { std.sys.Signals.close(move signals) ?? () }
+        provide { SqliteDb(move db), Api } {
+            std.sys.Stdio.eprintln("webhook queue listening on http://127.0.0.1:$PORT (db: $DB_PATH)")
+            try {
+                http.serve_on_signals(listener, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction { .Continue })?
+                std.sys.Stdio.eprintln("webhook queue stopped")
+                0
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: server stopped")
+                    1
+                },
+            }
+        }
+    }
+}

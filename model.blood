@@ -1,0 +1,155 @@
+/// Model-checked state machine for the webhook queue.
+///
+/// Two idempotency keys (A, B), one worker, at most MAX_ATTEMPTS delivery attempts per event.
+/// `verify` explores every reachable interleaving of enqueue / claim / succeed / fail.
+namespace blood_webhook_poc
+
+pub const MAX_ATTEMPTS: u8 = 3
+
+@derive(Eq, Hash, Copy, Show, verify.Statechart)
+pub enum Status { Absent, Queued, InFlight, Delivered, Dead }
+
+@derive(Eq, Hash, Copy, Show)
+pub struct Event {
+    pub status: Status = .Absent,
+    /// Failed delivery attempts so far.
+    pub attempts: u8 = 0,
+    /// Successful deliveries. Must never exceed 1.
+    pub delivered: u8 = 0,
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub struct QueueState {
+    pub a: Event = Event {},
+    pub b: Event = Event {},
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub enum Key { A, B }
+
+@derive(Eq, Hash, Copy, Show)
+pub enum Action {
+    /// A webhook arrives with this idempotency key (possibly a replay of an earlier one).
+    Enqueue { key: Key },
+    /// The worker picks up a queued event.
+    Claim { key: Key },
+    /// Delivery succeeded.
+    Succeed { key: Key },
+    /// Delivery failed; retry unless attempts are exhausted.
+    Fail { key: Key },
+}
+
+/// `dedupe: false` is the deliberately buggy variant: a replayed idempotency key re-queues
+/// an event that was already delivered.
+@derive(Copy)
+pub struct QueueModel {
+    pub dedupe: bool = true,
+}
+
+priv fn slot(s: QueueState, key: Key) -> Event {
+    match key { .A => s.a, .B => s.b }
+}
+
+priv fn put(s: QueueState, key: Key, e: Event) -> QueueState {
+    match key {
+        .A => QueueState { a: e, b: s.b },
+        .B => QueueState { a: s.a, b: e },
+    }
+}
+
+impl verify.Model<QueueState, Action> for QueueModel {
+    fn init(_m: Self, mut out: Vec<QueueState>) {
+        out.push(QueueState {})
+    }
+
+    fn actions(_m: Self, _s: QueueState, mut out: Vec<Action>) {
+        for key in [Key.A, Key.B] {
+            out.push(.Enqueue { key })
+            out.push(.Claim { key })
+            out.push(.Succeed { key })
+            out.push(.Fail { key })
+        }
+    }
+
+    /// `.None` means the action is not enabled in this state.
+    fn step(m: Self, s: QueueState, a: Action) -> Option<QueueState> {
+        match a {
+            .Enqueue { key } => {
+                let e = slot(s, key)
+                if e.status is .Absent {
+                    .Some(put(s, key, Event { status: .Queued }))
+                } else if !m.dedupe && e.status is .Delivered {
+                    // Bug: forgets the key was already handled and queues it again.
+                    .Some(put(s, key, Event { status: .Queued, attempts: e.attempts, delivered: e.delivered }))
+                } else {
+                    .None
+                }
+            },
+            .Claim { key } => {
+                let e = slot(s, key)
+                if e.status is .Queued {
+                    .Some(put(s, key, Event { status: .InFlight, attempts: e.attempts, delivered: e.delivered }))
+                } else {
+                    .None
+                }
+            },
+            .Succeed { key } => {
+                let e = slot(s, key)
+                if e.status is .InFlight {
+                    .Some(put(s, key, Event { status: .Delivered, attempts: e.attempts, delivered: e.delivered + 1 }))
+                } else {
+                    .None
+                }
+            },
+            .Fail { key } => {
+                let e = slot(s, key)
+                if !(e.status is .InFlight) { return .None }
+                let attempts = e.attempts + 1
+                let status: Status = if attempts >= MAX_ATTEMPTS { .Dead } else { .Queued }
+                .Some(put(s, key, Event { status, attempts, delivered: e.delivered }))
+            },
+        }
+    }
+
+    fn check(_m: Self, s: QueueState, mut broken: Vec<verify.FailureId>) {
+        for e in [s.a, s.b] {
+            if e.delivered > 1 {
+                broken.push(verify.FailureId.invariant("delivered", .Custom("delivered_twice")))
+            }
+            if e.attempts > MAX_ATTEMPTS {
+                broken.push(verify.FailureId.invariant("attempts", .Custom("retry_limit_exceeded")))
+            }
+            if e.status is .Dead && e.attempts < MAX_ATTEMPTS {
+                broken.push(verify.FailureId.invariant("dead", .Custom("dead_before_retry_limit")))
+            }
+        }
+    }
+}
+
+priv fn short(e: Event) -> str {
+    let name = match e.status {
+        .Absent => "absent",
+        .Queued => "queued",
+        .InFlight => "in_flight",
+        .Delivered => "delivered",
+        .Dead => "dead",
+    }
+    "${name}/${e.attempts}/${e.delivered}"
+}
+
+/// Readable trace labels: `A=<status>/<attempts>/<delivered> B=...`.
+impl verify.Statechart for QueueState {
+    fn chart_nodes() -> Vec<verify.ChartNode> { [] }
+    fn chart_id(s: Self) -> str { "A=${short(s.a)} B=${short(s.b)}" }
+}
+
+impl verify.Named<Action> for QueueModel {
+    fn action_name(_m: Self, a: Action) -> str {
+        match a {
+            .Enqueue { key } => "enqueue(${key})",
+            .Claim { key } => "claim(${key})",
+            .Succeed { key } => "succeed(${key})",
+            .Fail { key } => "fail(${key})",
+        }
+    }
+}

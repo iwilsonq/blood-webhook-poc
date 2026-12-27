@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/blood_webhook_poc
+webhooks.db
+webhooks.db.work
+webhooks.db-*
+server.log
