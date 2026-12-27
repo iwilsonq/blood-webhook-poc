@@ -1,0 +1,97 @@
+/// SQLite-backed webhook queue. Mirrors the model in model.blood:
+/// queued -> in_flight -> delivered, or back to queued on failure, or dead after MAX_ATTEMPTS.
+namespace blood_webhook_poc
+
+const SCHEMA: str = "CREATE TABLE IF NOT EXISTS webhooks (id INTEGER PRIMARY KEY AUTOINCREMENT, idempotency_key TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, received_at_ms INTEGER NOT NULL)"
+
+@derive(std.Json, Eq, Show)
+pub struct Webhook {
+    pub id: i64,
+    pub idempotency_key: str,
+    pub payload: str,
+    pub status: str,
+    pub attempts: i64,
+    pub received_at_ms: i64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Enqueued {
+    pub id: i64,
+    pub duplicate: bool,
+    pub status: str,
+}
+
+/// Wall-clock milliseconds, read through the `std.sys.Clock` effect so tests can fix it.
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(SCHEMA)?
+}
+
+fn cell_int(rows: bsqlite.RowSet, i: u64, col: u64) -> i64 {
+    if rows.cell(i, col) is .Some(v) { v.as_i64() ?? 0 } else { 0 }
+}
+
+fn cell_text(rows: bsqlite.RowSet, i: u64, col: u64) -> str {
+    if rows.cell(i, col) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+fn read_row(rows: bsqlite.RowSet, i: u64) -> Webhook {
+    Webhook {
+        id: cell_int(rows, i, 0),
+        idempotency_key: cell_text(rows, i, 1),
+        payload: cell_text(rows, i, 2),
+        status: cell_text(rows, i, 3),
+        attempts: cell_int(rows, i, 4),
+        received_at_ms: cell_int(rows, i, 5),
+    }
+}
+
+const COLUMNS: str = "SELECT id, idempotency_key, payload, status, attempts, received_at_ms FROM webhooks"
+
+fn find_by_key(mut db: bsqlite.Database, key: str) -> Option<Webhook> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rows = db.query_params("$COLUMNS WHERE idempotency_key = ?1", params.view_of())?
+    if rows.len() == 0 { .None } else { .Some(read_row(rows, 0)) }
+}
+
+/// Stores a webhook unless its idempotency key was already seen; a replay returns the original row.
+pub fn enqueue(mut db: bsqlite.Database, key: str, payload: str) -> Enqueued
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { bsqlite.Error }
+{
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(payload), .Int(now_ms())]
+    let inserted = db.exec_params(
+        "INSERT OR IGNORE INTO webhooks(idempotency_key, payload, status, received_at_ms) VALUES(?1, ?2, 'queued', ?3)",
+        params.view_of(),
+    )?
+    let .Some(row) = find_by_key(mut db, key)? else { fail bsqlite.Error.Corrupt }
+    Enqueued { id: row.id, duplicate: inserted == 0, status: row.status }
+}
+
+pub fn list(mut db: bsqlite.Database) -> Vec<Webhook> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("$COLUMNS ORDER BY id")?
+    let out: Vec<Webhook> = []
+    for i in 0..rows.len() { out.push(read_row(rows, i)) }
+    out
+}
+
+/// Claims the oldest queued webhook, "delivers" it, and records the outcome.
+/// Delivery fails when the payload contains `"fail":true`, which exercises retries.
+/// Returns `.None` when nothing is queued.
+pub fn process_next(mut db: bsqlite.Database) -> Option<Webhook> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("$COLUMNS WHERE status = 'queued' ORDER BY id LIMIT 1")?
+    if rows.len() == 0 { return .None }
+    let job = read_row(rows, 0)
+    let claim: Vec<bsqlite.OwnedVal> = [.Int(job.id)]
+    let _ = db.exec_params("UPDATE webhooks SET status = 'in_flight' WHERE id = ?1 AND status = 'queued'", claim.view_of())?
+
+    let failed = job.payload.replace(" ", "").contains("\"fail\":true")
+    let attempts = if failed { job.attempts + 1 } else { job.attempts }
+    let status = if !failed { "delivered" } else if attempts >= MAX_ATTEMPTS.to_i64() { "dead" } else { "queued" }
+    let update: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(status), .Int(attempts), .Int(job.id)]
+    let _ = db.exec_params("UPDATE webhooks SET status = ?1, attempts = ?2 WHERE id = ?3", update.view_of())?
+    .Some(Webhook { id: job.id, idempotency_key: job.idempotency_key, payload: job.payload, status, attempts, received_at_ms: job.received_at_ms })
+}

@@ -1,0 +1,20 @@
+namespace blood_webhook_poc
+
+fn explore(dedupe: bool, name: str) -> verify.Proof<Action> {
+    let sp = verify.spec<QueueModel, QueueState, Action>(QueueModel { dedupe })
+    sp.try_explore(.{ name: name.clone(), deadlock: false }).verdict
+}
+
+test "safe queue: never delivered twice, retries bounded, dead only at the limit" {
+    let verdict = explore(true, "queue_safe")
+    verdict.assert_proved()
+    assert verdict is .Proved { stats: .Graph { states, .. } } && states > 1
+}
+
+test "buggy queue without idempotency: verify finds the shortest double-delivery trace" {
+    let sp = verify.spec<QueueModel, QueueState, Action>(QueueModel { dedupe: false })
+    let verdict = sp.try_explore(.{ name: "queue_no_dedupe", deadlock: false }).verdict
+    verdict.assert_violated()
+    verify.breaks("no_dedupe", verdict.clone(), op: .Some("delivered"), kind: .Some(.Custom("delivered_twice"))).assert_caught()
+    let _ = dbg(sp.format_proof("queue_no_dedupe", verdict, .None))
+}

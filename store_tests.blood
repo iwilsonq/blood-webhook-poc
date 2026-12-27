@@ -1,0 +1,64 @@
+namespace blood_webhook_poc
+
+fn fresh_db() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    init_schema(mut db)?
+    db
+}
+
+test "enqueue stamps received_at_ms from the clock effect" {
+    // Clock.Fixed always reads 0; Clock.Test starts at the epoch and moves only when advanced.
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        provide { std.sys.MemFs } {
+            let db = fresh_db()?
+            defer bsqlite.Database.close(move db)
+            let first = enqueue(mut db, "evt_1", "{}")?
+            assert !first.duplicate && first.status == "queued"
+            let rows = list(mut db)?
+            assert rows.len() == 1 && rows[0].received_at_ms == 5_000
+        }
+    }
+}
+
+test "replaying an idempotency key returns the original row and stores nothing new" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let db = fresh_db()?
+        defer bsqlite.Database.close(move db)
+        let first = enqueue(mut db, "evt_1", "{\"n\":1}")?
+        let replay = enqueue(mut db, "evt_1", "{\"n\":2}")?
+        assert first.id == replay.id && !first.duplicate && replay.duplicate
+        let rows = list(mut db)?
+        assert rows.len() == 1 && rows[0].payload == "{\"n\":1}"
+    }
+}
+
+test "processing delivers a healthy webhook once and never picks it up again" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let db = fresh_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = enqueue(mut db, "evt_ok", "{\"fail\":false}")?
+        let done = process_next(mut db)?
+        assert done is .Some(w) && w.status == "delivered" && w.attempts == 0
+        assert process_next(mut db)? is .None
+    }
+}
+
+test "a failing webhook is retried until MAX_ATTEMPTS, then marked dead" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let db = fresh_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = enqueue(mut db, "evt_bad", "{\"fail\": true}")?
+        let seen: Vec<str> = []
+        loop (i: u64 = 0) {
+            if process_next(mut db)? is .Some(w) {
+                seen.push("${w.status}:${w.attempts}")
+                continue(i + 1)
+            } else {
+                break
+            }
+        }
+        assert seen == ["queued:1", "queued:2", "dead:3"]
+    }
+}
